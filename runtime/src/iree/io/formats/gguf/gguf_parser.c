@@ -88,6 +88,10 @@ enum ggml_type_e {
   GGML_TYPE_Q1_0 = 41,
   GGML_TYPE_Q2_0 = 42,
   GGML_TYPE_COUNT = 43,
+  // Prism-private PTQ1_0 (group-128 ternary): 128 values, 28 bytes
+  // (qs[24] + qh[2] + F16 d). Out-of-range of the dense traits table;
+  // handled explicitly in iree_io_gguf_calculate_storage_size.
+  GGML_TYPE_PTQ1_0 = 143,
 };
 typedef uint32_t ggml_type_t;
 
@@ -286,16 +290,22 @@ static uint64_t iree_io_gguf_power_of_two_alignment(uint32_t alignment) {
 static iree_status_t iree_io_gguf_calculate_storage_size(
     const gguf_tensor_info_t* tensor_info, uint64_t* out_storage_size) {
   *out_storage_size = 0;
-  if (tensor_info->type >= GGML_TYPE_COUNT) {
-    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
-                            "GGML tensor type %d not supported",
-                            (int)tensor_info->type);
-  }
-  const ggml_type_traits_t type_traits = ggml_type_traits[tensor_info->type];
-  if (type_traits.block_elements == 0 || type_traits.block_bytes == 0) {
-    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
-                            "GGML tensor type %d not supported",
-                            (int)tensor_info->type);
+  ggml_type_traits_t type_traits;
+  if (tensor_info->type == (ggml_type_t)GGML_TYPE_PTQ1_0) {
+    type_traits.block_elements = 128;
+    type_traits.block_bytes = 28;
+  } else {
+    if (tensor_info->type >= GGML_TYPE_COUNT) {
+      return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                              "GGML tensor type %d not supported",
+                              (int)tensor_info->type);
+    }
+    type_traits = ggml_type_traits[tensor_info->type];
+    if (type_traits.block_elements == 0 || type_traits.block_bytes == 0) {
+      return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                              "GGML tensor type %d not supported",
+                              (int)tensor_info->type);
+    }
   }
 
   uint64_t row_length = 1;
