@@ -11,6 +11,7 @@
 #include "iree/base/internal/math.h"
 #include "iree/base/threading/mutex.h"
 #include "iree/base/threading/thread.h"
+#include "iree/base/time.h"
 #include "iree/hal/driver/amd/gpu/dispatch.h"
 #include "iree/hal/driver/amd/gpu/executable.h"
 #include "iree/hal/driver/amd/gpu/queue/blit.h"
@@ -35,6 +36,9 @@
 #include "iree/hal/driver/amd/gpu/queue/user_queue.h"
 #include "iree/hal/driver/amd/status.h"
 #include "iree/hal/utils/host_wait.h"
+
+#include <stdio.h>
+#include <time.h>
 
 typedef enum iree_hal_amd_gpu_pm4_wait_kind_e {
   IREE_HAL_AMD_GPU_PM4_WAIT_READY,
@@ -1258,6 +1262,20 @@ static bool iree_hal_amd_gpu_pm4_retire(
     iree_hal_amd_gpu_completion_scope_unlock(scope);
     const amdf_status_t status = iree_hal_amd_gpu_pm4_kmq_storage_refresh(
         queue->kernel, &native_retired);
+    {
+      const uint64_t slot = position & queue->retirement.capacity_mask;
+      const uint64_t native_point =
+          queue->kernel ? queue->kernel->points[slot] : 0;
+      fprintf(stderr,
+              "[devlost] retire submitted=%llu retired=%llu slot=%llu "
+              "points_slot=%llu native_retired=%llu status=0x%016llX "
+              "t_ns=%lld wall_s=%lld\n",
+              (unsigned long long)published, (unsigned long long)position,
+              (unsigned long long)slot, (unsigned long long)native_point,
+              (unsigned long long)native_retired, (unsigned long long)status,
+              (long long)iree_time_now(), (long long)time(NULL));
+      fflush(stderr);
+    }
     if (!amdf_status_is_ok(status)) {
       iree_hal_amd_gpu_pm4_fail_native(queue, status,
                                        "kernel_queue_refresh_status");

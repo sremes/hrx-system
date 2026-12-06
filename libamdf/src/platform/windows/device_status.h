@@ -10,6 +10,9 @@
 #include "libamdf/src/atomics.h"
 #include "libamdf/src/platform/windows/kmt_api.h"
 
+#include <stdio.h>
+#include <time.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif  // __cplusplus
@@ -37,6 +40,13 @@ amdf_status_t amdf_kmt_device_status_query(
 void amdf_kmt_device_status_record_reset(
     amdf_kmt_device_status_t* device_status);
 
+// Slice-33 [devlost] diagnostics: monotonic/wall-clock timestamps of the last
+// non-sentinel progress sample, the last accepted native point, and the first
+// DEVICE_LOST latch. Implemented in device_status.c; zero until observed.
+void amdf_kmt_device_status_note_progress(uint64_t progress);
+void amdf_kmt_device_status_note_accepted(uint64_t submission);
+void amdf_kmt_device_status_log_timestamps(const char* tag);
+
 // Samples an owned monitored fence whose normal values exclude UINT64_MAX.
 // Windows may signal that reserved value on TDR. It is failure, not completion:
 // latch device loss and return no new retirement evidence. Normal observation
@@ -47,9 +57,17 @@ static inline uint64_t amdf_kmt_device_status_query_fence_progress(
   const uint64_t progress = *fence_pointer;
   MemoryBarrier();
   if (progress == UINT64_MAX) {
+    const unsigned long long tick_ms = (unsigned long long)GetTickCount64();
+    const long long wall_s = (long long)time(NULL);
+    fprintf(stderr,
+            "[devlost] fence-sentinel raw=0xFFFFFFFFFFFFFFFF "
+            "dec=18446744073709551615 fence=%p tick_ms=%llu wall_s=%lld\n",
+            (const void*)fence_pointer, tick_ms, wall_s);
+    fflush(stderr);
     amdf_kmt_device_status_record_reset(device_status);
     return 0;
   }
+  amdf_kmt_device_status_note_progress(progress);
   return progress;
 }
 

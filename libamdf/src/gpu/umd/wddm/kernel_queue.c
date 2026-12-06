@@ -14,6 +14,9 @@
 #include "libamdf/src/platform/wait.h"
 #include "libamdf/src/wait.h"
 
+#include <stdio.h>
+#include <time.h>
+
 enum {
   AMDF_GPU_WINDOWS_WAIT_SIGNALED = 0,
 };
@@ -134,6 +137,22 @@ amdf_status_t amdf_gpu_umd_kernel_queue_submit(
   amdf_status_t status = amdf_gpu_dxg_adapter_submit_kernel_queue(
       &queue->device->provider_adapter, queue->native, command_buffer_address,
       command_buffer_byte_length, submission, &accepted);
+  {
+    const amdf_status_t queue_failure =
+        amdf_atomic_uint64_load_acquire(&queue->failure);
+    fprintf(stderr,
+            "[devlost] submit status=0x%016llX dom=%u code=0x%08X accepted=%d "
+            "failure=0x%016llX submission=%llu tick_ms=%llu wall_s=%lld\n",
+            (unsigned long long)status,
+            (unsigned int)amdf_status_domain(status),
+            (unsigned int)amdf_status_code(status), accepted ? 1 : 0,
+            (unsigned long long)queue_failure, (unsigned long long)submission,
+            (unsigned long long)GetTickCount64(), (long long)time(NULL));
+    fflush(stderr);
+    if (!amdf_status_is_ok(status)) {
+      amdf_kmt_device_status_log_timestamps("submit");
+    }
+  }
   if (!amdf_status_is_ok(status)) {
     status = amdf_kmt_device_status_observe_error(
         &queue->device->status, queue->device->kmt, queue->device->device,
@@ -144,6 +163,8 @@ amdf_status_t amdf_gpu_umd_kernel_queue_submit(
       amdf_atomic_uint64_store_release(&queue->failure, status);
       return AMDF_STATUS_OK;
     }
+  } else {
+    amdf_kmt_device_status_note_accepted(submission);
   }
   return status;
 }

@@ -6,8 +6,12 @@
 
 #include "iree/hal/driver/amd/gpu/queue/pm4/kmq/storage.h"
 
+#include "iree/base/time.h"
 #include "iree/hal/driver/amd/gpu/queue/backing.h"
 #include "iree/hal/driver/amd/status.h"
+
+#include <stdio.h>
+#include <time.h>
 
 iree_status_t iree_hal_amd_gpu_pm4_kmq_storage_allocate(
     iree_hal_amd_gpu_context_t* context, uint32_t family_ordinal,
@@ -59,8 +63,24 @@ amdf_status_t iree_hal_amd_gpu_pm4_kmq_storage_submit(
       .commands = &storage->pending,
   };
   uint64_t point = 0;
+  const uint64_t pending_offset = storage->pending.byte_offset;
+  const uint64_t pending_length = storage->pending.byte_length;
   amdf_status_t status = storage->context->gpu->kernel_queue_submit(
       storage->queue, &submission, &point);
+  {
+    const uint64_t slot = position & storage->capacity_mask;
+    fprintf(stderr,
+            "[devlost] kmq-submit position=%llu pending_off=%llu "
+            "pending_len=%llu point=%llu points_slot=%llu last_submission=%llu "
+            "status=0x%016llX t_ns=%lld wall_s=%lld\n",
+            (unsigned long long)position, (unsigned long long)pending_offset,
+            (unsigned long long)pending_length, (unsigned long long)point,
+            (unsigned long long)storage->points[slot],
+            (unsigned long long)storage->last_submission,
+            (unsigned long long)status, (long long)iree_time_now(),
+            (long long)time(NULL));
+    fflush(stderr);
+  }
   if (amdf_status_is_ok(status)) {
     storage->points[position & storage->capacity_mask] = point;
     storage->last_submission = point;
@@ -77,6 +97,18 @@ amdf_status_t iree_hal_amd_gpu_pm4_kmq_storage_refresh(
   };
   amdf_status_t status = storage->context->api->kernel_queue_refresh_status(
       storage->queue, &snapshot);
+  {
+    const uint64_t retired =
+        amdf_status_is_ok(status) ? snapshot.retired_submission : UINT64_MAX;
+    fprintf(stderr,
+            "[devlost] kmq-refresh retired=%llu terminal=0x%016llX "
+            "status=0x%016llX t_ns=%lld wall_s=%lld\n",
+            (unsigned long long)retired,
+            (unsigned long long)snapshot.terminal_status,
+            (unsigned long long)status, (long long)iree_time_now(),
+            (long long)time(NULL));
+    fflush(stderr);
+  }
   if (amdf_status_is_ok(status)) {
     status = snapshot.terminal_status;
     *out_retired = snapshot.retired_submission;

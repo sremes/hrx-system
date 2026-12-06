@@ -8,6 +8,75 @@
 
 #include <ntstatus.h>
 
+#include <stdio.h>
+#include <time.h>
+
+// Slice-33 [devlost] timestamp trio. Written by the failure/progress threads,
+// read when logging a failure line. Diagnostic only; benign races resolve to
+// the nearest sample.
+static volatile uint64_t g_devlost_last_progress = 0;
+static volatile uint64_t g_devlost_last_progress_tick_ms = 0;
+static volatile long long g_devlost_last_progress_wall_s = 0;
+static volatile uint64_t g_devlost_last_accepted = 0;
+static volatile uint64_t g_devlost_last_accepted_tick_ms = 0;
+static volatile long long g_devlost_last_accepted_wall_s = 0;
+static volatile uint64_t g_devlost_first_lost_tick_ms = 0;
+static volatile long long g_devlost_first_lost_wall_s = 0;
+
+void amdf_kmt_device_status_note_progress(uint64_t progress) {
+  if (progress != g_devlost_last_progress) {
+    g_devlost_last_progress = progress;
+    g_devlost_last_progress_tick_ms = (uint64_t)GetTickCount64();
+    g_devlost_last_progress_wall_s = (long long)time(NULL);
+  }
+}
+
+void amdf_kmt_device_status_note_accepted(uint64_t submission) {
+  g_devlost_last_accepted = submission;
+  g_devlost_last_accepted_tick_ms = (uint64_t)GetTickCount64();
+  g_devlost_last_accepted_wall_s = (long long)time(NULL);
+}
+
+void amdf_kmt_device_status_log_timestamps(const char* tag) {
+  fprintf(stderr,
+          "[devlost] timestamps tag=%s last_progress=%llu "
+          "last_progress_tick_ms=%llu last_progress_wall_s=%lld "
+          "last_accepted=%llu last_accepted_tick_ms=%llu "
+          "last_accepted_wall_s=%lld first_lost_tick_ms=%llu "
+          "first_lost_wall_s=%lld\n",
+          tag, (unsigned long long)g_devlost_last_progress,
+          (unsigned long long)g_devlost_last_progress_tick_ms,
+          (long long)g_devlost_last_progress_wall_s,
+          (unsigned long long)g_devlost_last_accepted,
+          (unsigned long long)g_devlost_last_accepted_tick_ms,
+          (long long)g_devlost_last_accepted_wall_s,
+          (unsigned long long)g_devlost_first_lost_tick_ms,
+          (long long)g_devlost_first_lost_wall_s);
+  fflush(stderr);
+}
+
+static const char* amdf_kmt_devlost_exec_state_name(
+    D3DKMT_DEVICEEXECUTION_STATE state) {
+  switch (state) {
+    case D3DKMT_DEVICEEXECUTION_ACTIVE:
+      return "ACTIVE";
+    case D3DKMT_DEVICEEXECUTION_RESET:
+      return "RESET";
+    case D3DKMT_DEVICEEXECUTION_HUNG:
+      return "HUNG";
+    case D3DKMT_DEVICEEXECUTION_STOPPED:
+      return "STOPPED";
+    case D3DKMT_DEVICEEXECUTION_ERROR_OUTOFMEMORY:
+      return "ERROR_OUTOFMEMORY";
+    case D3DKMT_DEVICEEXECUTION_ERROR_DMAFAULT:
+      return "ERROR_DMAFAULT";
+    case D3DKMT_DEVICEEXECUTION_ERROR_DMAPAGEFAULT:
+      return "ERROR_DMAPAGEFAULT";
+    default:
+      return "UNKNOWN";
+  }
+}
+
 void amdf_kmt_device_status_initialize(
     amdf_kmt_device_status_t* device_status) {
   amdf_atomic_uint64_initialize(&device_status->terminal_status,
@@ -27,10 +96,23 @@ static bool amdf_kmt_status_is_device_lost(NTSTATUS status) {
 static amdf_status_t amdf_kmt_device_status_publish(
     amdf_kmt_device_status_t* device_status, amdf_status_t terminal_status) {
   uint64_t expected = AMDF_STATUS_OK;
-  return amdf_atomic_uint64_compare_exchange_acq_rel(
-             &device_status->terminal_status, &expected, terminal_status)
-             ? terminal_status
-             : expected;
+  const bool first_publish = amdf_atomic_uint64_compare_exchange_acq_rel(
+      &device_status->terminal_status, &expected, terminal_status);
+  if (first_publish) {
+    g_devlost_first_lost_tick_ms = (uint64_t)GetTickCount64();
+    g_devlost_first_lost_wall_s = (long long)time(NULL);
+    fprintf(stderr,
+            "[devlost] device-lost-latch status=0x%016llX dom=%u code=0x%08X "
+            "tick_ms=%llu wall_s=%lld\n",
+            (unsigned long long)terminal_status,
+            (unsigned int)amdf_status_domain(terminal_status),
+            (unsigned int)amdf_status_code(terminal_status),
+            (unsigned long long)g_devlost_first_lost_tick_ms,
+            (long long)g_devlost_first_lost_wall_s);
+    fflush(stderr);
+    return terminal_status;
+  }
+  return expected;
 }
 
 void amdf_kmt_device_status_record_reset(
@@ -48,6 +130,14 @@ static amdf_status_t amdf_kmt_device_status_refresh(
   query.hDevice = device;
   query.StateType = D3DKMT_DEVICESTATE_EXECUTION;
   const NTSTATUS query_status = api->get_device_state(&query);
+  fprintf(stderr,
+          "[devlost] getdevicestate ntstatus=0x%08X execstate=%u(%s) "
+          "tick_ms=%llu wall_s=%lld\n",
+          (unsigned int)query_status, (unsigned int)query.ExecutionState,
+          amdf_kmt_devlost_exec_state_name(query.ExecutionState),
+          (unsigned long long)GetTickCount64(), (long long)time(NULL));
+  fflush(stderr);
+  amdf_kmt_device_status_log_timestamps("refresh");
   if (amdf_kmt_status_is_device_lost(query_status)) {
     return amdf_kmt_device_status_publish(device_status,
                                           amdf_kmt_make_status(query_status));
@@ -92,6 +182,16 @@ amdf_status_t amdf_kmt_device_status_observe_error(
   }
   const amdf_status_t status =
       amdf_kmt_device_status_refresh(device_status, api, device);
+  if (!amdf_status_is_ok(status)) {
+    fprintf(stderr,
+            "[devlost] observe-error op_dom=%u op_code=0x%08X "
+            "result=0x%016llX tick_ms=%llu wall_s=%lld\n",
+            (unsigned int)amdf_status_domain(operation_status),
+            (unsigned int)amdf_status_code(operation_status),
+            (unsigned long long)status,
+            (unsigned long long)GetTickCount64(), (long long)time(NULL));
+    fflush(stderr);
+  }
   return amdf_status_is_ok(status) ? operation_status : status;
 }
 
