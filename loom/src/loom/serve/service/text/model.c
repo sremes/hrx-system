@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <stdio.h>
+
 #include "iree/async/operations/semaphore.h"
 #include "iree/vm/buffer.h"
 #include "iree/vm/sync.h"
@@ -1168,6 +1170,19 @@ static iree_status_t loom_serve_text_publish_state_bindings(
   const iree_byte_span_t origins =
       model->control.host.bytes[TEXT_HOST_STATE_ORIGINS];
   if (origins.data_length) {
+    // Slice 28 LOUD bound: origins upload targets epoch[2] at offset 0.
+    // A transfer past its length would silently corrupt the page-map slab.
+    const iree_device_size_t epoch2_length =
+        iree_hal_buffer_byte_length(model->state.epoch.buffers[2]);
+    if ((uint64_t)origins.data_length > (uint64_t)epoch2_length) {
+      fprintf(stderr,
+              "[serve-disc] origins-upload OOB data_length=%zu epoch2=%llu\n",
+              origins.data_length, (unsigned long long)epoch2_length);
+      fflush(stderr);
+      return iree_make_status(
+          IREE_STATUS_OUT_OF_RANGE,
+          "state origins upload exceeds epoch[2] length");
+    }
     const iree_hal_transfer_region_t upload_region = {
         .row_length = origins.data_length,
         .row_count = 1,
@@ -1201,6 +1216,41 @@ iree_status_t loom_serve_text_row_bind_request(loom_serve_text_row_t* row,
                                 iree_vm_variant_span_empty());
 }
 
+// Slice 28: chained-epoch retirement join. Host packets (HOST_METADATA /
+// HOST_TOKENS via encode_epoch, HOST_PLAN / HOST_INPUT via epoch_plan_write)
+// and state.epoch.* slabs are reused across epochs. Semaphore readiness is
+// not retirement (execution.h:198-204): the prior epoch's queue-captured
+// payloads must actually retire before N+1 rewrites or rebinds them. This
+// helper lives at the submit boundary (not in a shared header) so the
+// service's async ALL wait cannot overlap a rewrite with unretired device
+// use. Probe C verdict: N+1 rewrote/rebound while N was still unretired.
+static iree_status_t loom_serve_text_model_join_prior_epoch(
+    loom_serve_text_model_t* model) {
+  if (!model->execution) {
+    return iree_ok_status();
+  }
+  if (loom_runtime_execution_is_retired(model->execution)) {
+    return iree_ok_status();
+  }
+  fprintf(stderr,
+          "[serve-disc] retire-join wait pending is_retired=0 "
+          "joining prior epoch before rewrite\n");
+  fflush(stderr);
+  IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(model->execution));
+  if (!loom_runtime_execution_is_retired(model->execution)) {
+    fprintf(stderr,
+            "[serve-disc] retire-join FAILED still unretired after drain; "
+            "refusing N+1 rewrite\n");
+    fflush(stderr);
+    return iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION,
+        "epoch N+1 rewrite attempted on unretired prior epoch payloads");
+  }
+  fprintf(stderr, "[serve-disc] retire-join drained now retired=1\n");
+  fflush(stderr);
+  return iree_ok_status();
+}
+
 iree_status_t loom_serve_text_model_submit_epoch(
     loom_serve_text_model_t* model, iree_host_size_t span_count,
     const loom_serve_text_span_t* spans, const uint32_t* output_limits,
@@ -1231,6 +1281,10 @@ iree_status_t loom_serve_text_model_submit_epoch(
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                             "epoch span count exceeds the submission budget");
   }
+  // Slice 28 retirement join: prior epoch N must be retired before N+1
+  // rewrites HOST_* payloads or rebinds state.epoch.* slabs. Readiness alone
+  // (service await_work ok=1) does not retire queue-captured payloads.
+  IREE_RETURN_IF_ERROR(loom_serve_text_model_join_prior_epoch(model));
   // Validate the caller's plan before changing reusable payloads or submitting
   // any work. The device consumes this one established partition invariant.
   iree_host_size_t token_count = 0;
@@ -1454,8 +1508,32 @@ iree_status_t loom_serve_text_model_submit_epoch(
   model->invocation.span_count = span_count;
   model->invocation.flags = (output_limits ? TEXT_EPOCH_FLAG_VERIFY : 0) |
                             (continuation ? TEXT_EPOCH_FLAG_CONTINUATION : 0);
-  status =
-      loom_serve_text_state_grow(&model->state, span_count, spans, extents);
+  // Slice 28 LOUD bound: state_grow uploads row maps into epoch[2] at
+  // map_origin + map_index*4. Worst-case extent must fit epoch[2], else the
+  // chained epoch would silently overrun the page-map slab.
+  {
+    const iree_device_size_t epoch2_length =
+        iree_hal_buffer_byte_length(model->state.epoch.buffers[2]);
+    const uint64_t map_end =
+        (uint64_t)model->state.storage.map_origin +
+        (uint64_t)model->row_count *
+            (uint64_t)model->state.storage.blocks_per_row * 4u;
+    if (map_end > (uint64_t)epoch2_length) {
+      fprintf(stderr,
+              "[serve-disc] map-upload OOB map_end=%llu epoch2=%llu "
+              "rows=%zu bpr=%zu origin=%llu\n",
+              (unsigned long long)map_end, (unsigned long long)epoch2_length,
+              model->row_count, model->state.storage.blocks_per_row,
+              (unsigned long long)model->state.storage.map_origin);
+      fflush(stderr);
+      status = iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                "map_index*4 exceeds epoch[2] length");
+    }
+  }
+  if (iree_status_is_ok(status)) {
+    status =
+        loom_serve_text_state_grow(&model->state, span_count, spans, extents);
+  }
   if (iree_status_is_ok(status)) {
     status = loom_serve_text_publish_state_bindings(model);
   }
@@ -1526,6 +1604,24 @@ iree_status_t loom_serve_text_model_submit_epoch(
        (uint64_t)transfer_length > IREE_HOST_SIZE_MAX)) {
     status = iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                               "source epoch transfer view exceeds host extent");
+  }
+  if (iree_status_is_ok(status)) {
+    // Slice 28 LOUD bound: the source-authored view must sit inside the plan
+    // buffer. An offset past data_length would silently map unowned bytes.
+    const iree_host_size_t plan_length =
+        iree_vm_buffer_length(transfer_plan);
+    if ((uint64_t)transfer_offset + (uint64_t)transfer_length >
+        (uint64_t)plan_length) {
+      fprintf(stderr,
+              "[serve-disc] transfer-view OOB offset=%lld length=%lld "
+              "plan=%zu\n",
+              (long long)transfer_offset, (long long)transfer_length,
+              plan_length);
+      fflush(stderr);
+      status = iree_make_status(
+          IREE_STATUS_OUT_OF_RANGE,
+          "source epoch transfer view exceeds plan data_length");
+    }
   }
   if (iree_status_is_ok(status)) {
     status = iree_vm_buffer_map_read(transfer_plan, transfer_offset,
