@@ -2491,7 +2491,7 @@ HIPAPI hipError_t hipGetDeviceProperties(hipDeviceProp_t* prop, int device) {
   memcpy(prop->gcnArchName, device_obj->gcn_arch_name,
          sizeof(device_obj->gcn_arch_name));
 
-  const bool is_gfx1100 = strncmp(prop->gcnArchName, "gfx1100", 7) == 0;
+  const bool is_gfx1100 = strncmp(prop->gcnArchName, "gfx11", 5) == 0;
   const bool is_gfx942 = strncmp(prop->gcnArchName, "gfx942", 6) == 0;
   const iree_hal_physical_device_identity_t* physical_identity =
       iree_hip_physical_device_identity(device_obj);
@@ -2702,7 +2702,7 @@ HIPAPI hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attr,
   }
 
   // Map attributes to device properties.
-  const bool is_gfx1100 = strncmp(device_obj->gcn_arch_name, "gfx1100", 7) == 0;
+  const bool is_gfx1100 = strncmp(device_obj->gcn_arch_name, "gfx11", 5) == 0;
   const bool is_gfx942 = strncmp(device_obj->gcn_arch_name, "gfx942", 6) == 0;
   switch (attr) {
     case hipDeviceAttributeEccEnabled:

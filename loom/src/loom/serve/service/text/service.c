@@ -8,6 +8,8 @@
 
 #include <string.h>
 
+#include <stdio.h>
+
 #include "iree/async/util/proactor_pool.h"
 #include "iree/base/internal/arena.h"
 #include "iree/base/threading/mutex.h"
@@ -489,7 +491,16 @@ static iree_status_t loom_serve_text_submit_epoch(
   state->phase_start = start;
   state->epoch_spans = count;
   state->epoch_tokens = service->epoch.input_count;
+  const uint64_t disc_issued = state->issued_epochs;
+  const uint64_t disc_serial = service->epoch.start.serial;
   iree_slim_mutex_unlock(&service->heartbeat.mutex);
+  fprintf(stderr,
+          "[serve-disc] submit-epoch serial=%llu issued_epochs=%llu spans=%zu "
+          "tokens=%zu device_epochs=%zu\n",
+          (unsigned long long)disc_serial, (unsigned long long)disc_issued,
+          (size_t)count, (size_t)service->epoch.input_count,
+          (size_t)service->epoch.device_epochs);
+  fflush(stderr);
   IREE_TRACE_ZONE_APPEND_VALUE_I64(z0, service->epoch.start.serial);
   loom_serve_text_capture_t* capture = NULL;
   const bool encodes =
@@ -506,6 +517,15 @@ static iree_status_t loom_serve_text_submit_epoch(
     loom_serve_text_capture_release(capture);
   }
   if (iree_status_is_ok(status)) {
+    const bool disc_alloc =
+        service->pool.trim.pending &&
+        !loom_serve_text_model_is_reclaiming(service->model);
+    fprintf(stderr,
+            "[serve-disc] await-frontier work=%s frontier=%s trim_pending=%d\n",
+            disc_alloc ? "TEXT_WORK_EPOCH_ALLOCATIONS" : "TEXT_WORK_EPOCH",
+            disc_alloc ? "model_allocation_frontier" : "completion.frontier",
+            (int)service->pool.trim.pending);
+    fflush(stderr);
     status = loom_serve_text_await_work(
         service, service->pool.trim.pending &&
                          !loom_serve_text_model_is_reclaiming(service->model)

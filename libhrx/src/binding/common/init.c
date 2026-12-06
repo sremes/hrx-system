@@ -121,7 +121,7 @@ static iree_status_t iree_hal_streaming_query_device_info(
       dispatch ? &dispatch->subgroup : NULL;
   const iree_hal_device_execution_spec_t* execution =
       dispatch ? &dispatch->execution : NULL;
-  const bool is_gfx1100 = strncmp(device->gcn_arch_name, "gfx1100", 7) == 0;
+  const bool is_gfx1100 = strncmp(device->gcn_arch_name, "gfx11", 5) == 0;
   const bool is_gfx942 = strncmp(device->gcn_arch_name, "gfx942", 6) == 0;
 
   // Cooperative launch is a property of the queue family selected for HIP

@@ -6,6 +6,8 @@
 
 #include "loom/serve/service/text/service_owner.h"
 
+#include <stdio.h>
+
 #include <string.h>
 
 bool loom_serve_text_has_work(const loom_serve_text_service_t* service) {
@@ -20,8 +22,15 @@ iree_status_t loom_serve_text_await_work(loom_serve_text_service_t* service,
       work == TEXT_WORK_EPOCH_ALLOCATIONS
           ? loom_serve_text_model_allocation_frontier(service->model)
           : service->completion.frontier;
-  IREE_RETURN_IF_ERROR(loom_runtime_execution_await(
-      &service->readiness, &frontier, &service->device_wait));
+  iree_status_t await_status = loom_runtime_execution_await(
+      &service->readiness, &frontier, &service->device_wait);
+  fprintf(stderr,
+          "[serve-disc] await_work work=%d frontier_values=[%llu,%llu] ok=%d\n",
+          (int)work, (unsigned long long)frontier.values[0],
+          (unsigned long long)frontier.values[1],
+          (int)iree_status_is_ok(await_status));
+  fflush(stderr);
+  IREE_RETURN_IF_ERROR(await_status);
   service->completion.work = work;
   IREE_TRACE({
     if (work == TEXT_WORK_EPOCH || work == TEXT_WORK_EPOCH_ALLOCATIONS) {
