@@ -44,6 +44,9 @@ iree_status_t iree_hal_amd_gpu_pm4_kmq_storage_allocate(
   amdf_kernel_queue_info_t info;
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_context_query_kernel_queue(
       context, storage->queue, &info, &storage->progress));
+  fprintf(stderr, "[devlost] kmq-create queue=%p fence_base=%p\n",
+          (void*)storage->queue, (void*)storage->progress);
+  fflush(stderr);
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_backing_allocate(
       context, memory_options, command_capacity, 64, &storage->memory,
       &storage->address));
@@ -65,6 +68,21 @@ amdf_status_t iree_hal_amd_gpu_pm4_kmq_storage_submit(
   uint64_t point = 0;
   const uint64_t pending_offset = storage->pending.byte_offset;
   const uint64_t pending_length = storage->pending.byte_length;
+  if (pending_offset == 1056 && pending_length == 320 &&
+      pending_offset + pending_length <= storage->memory.contents.data_length) {
+    const uint32_t* dwords =
+        (const uint32_t*)(storage->memory.contents.data + pending_offset);
+    fprintf(stderr,
+            "[devlost] kmq-ib position=%llu off=%llu len=%llu "
+            "%08X %08X %08X %08X %08X %08X %08X %08X "
+            "%08X %08X %08X %08X %08X %08X %08X %08X\n",
+            (unsigned long long)position, (unsigned long long)pending_offset,
+            (unsigned long long)pending_length, dwords[0], dwords[1], dwords[2],
+            dwords[3], dwords[4], dwords[5], dwords[6], dwords[7], dwords[8],
+            dwords[9], dwords[10], dwords[11], dwords[12], dwords[13],
+            dwords[14], dwords[15]);
+    fflush(stderr);
+  }
   amdf_status_t status = storage->context->gpu->kernel_queue_submit(
       storage->queue, &submission, &point);
   {
@@ -172,6 +190,9 @@ amdf_status_t iree_hal_amd_gpu_pm4_kmq_storage_free(
     }
   }
   if (storage->queue) {
+    fprintf(stderr, "[devlost] kmq-destroy queue=%p fence_base=%p\n",
+            (void*)storage->queue, (void*)storage->progress);
+    fflush(stderr);
     const amdf_status_t status =
         context->api->kernel_queue_destroy(storage->queue);
     if (status == amdf_make_api_status(AMDF_STATUS_CODE_BUSY)) {
