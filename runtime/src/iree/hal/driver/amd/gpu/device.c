@@ -1309,7 +1309,7 @@ static iree_status_t iree_hal_amd_gpu_device_create_prepared(
     status = iree_hal_amd_gpu_file_staging_allocate(
         (iree_hal_device_t*)device, context, family_ordinal, &file_profile,
         true, iree_async_proactor_pool_entry_proactor(device->proactor_entry),
-        8, 2 * 1024 * 1024,
+        8, 4 * 1024 * 1024,
         iree_async_proactor_pool_entry_node_id(device->proactor_entry),
         host_allocator, &device->file_staging);
   }
@@ -1351,7 +1351,7 @@ static iree_status_t iree_hal_amd_gpu_device_create_prepared(
           &file_profile,
           transfer->barriers.acquire != 0 || transfer->barriers.submission,
           iree_async_proactor_pool_entry_proactor(device->proactor_entry), 8,
-          2 * 1024 * 1024,
+          4 * 1024 * 1024,
           iree_async_proactor_pool_entry_node_id(device->proactor_entry),
           host_allocator, &transfer->file_staging);
     }
