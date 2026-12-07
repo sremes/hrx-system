@@ -6,6 +6,8 @@
 
 #include "iree/hal/driver/amd/gpu/queue/sdma/execution.h"
 
+#include <stdio.h>
+
 #include "iree/async/frontier_tracker.h"
 #include "iree/hal/driver/amd/gpu/queue/sdma/growth.h"
 #include "iree/hal/driver/amd/gpu/queue/sdma/state.h"
@@ -605,6 +607,18 @@ static bool iree_hal_amd_gpu_sdma_prepare(void* user_data, uint64_t position) {
         status = iree_hal_amd_gpu_sdma_growth_begin(operation, NULL);
         pending = iree_status_is_ok(status);
       }
+    }
+    if (operation->signal) {
+      const iree_hal_amd_gpu_signal_block_t* block = operation->signal->block;
+      const uint32_t slot =
+          block->stride ? (uint32_t)((operation->signal->device_address -
+                                      block->device_address) /
+                                     block->stride)
+                        : 0;
+      fprintf(stderr, "[sig] sdma-producer slot=%u addr=0x%llx\n", slot,
+              (unsigned long long)(operation->signal->device_address +
+                                   queue->options.signal_layout.value_offset));
+      fflush(stderr);
     }
     if (iree_status_is_ok(status) && !pending &&
         operation->kind == IREE_HAL_AMD_GPU_SDMA_OPERATION_EXECUTE) {

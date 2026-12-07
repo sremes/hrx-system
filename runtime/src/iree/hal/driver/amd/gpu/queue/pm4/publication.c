@@ -6,6 +6,8 @@
 
 #include "iree/hal/driver/amd/gpu/queue/pm4/publication.h"
 
+#include <stdio.h>
+
 #include "iree/base/internal/memory_copy.h"
 #include "iree/hal/driver/amd/gpu/queue/blit.h"
 #include "iree/hal/driver/amd/gpu/queue/control_program.h"
@@ -52,6 +54,13 @@ static uint32_t* iree_hal_amd_gpu_pm4_wait_emit(
     const iree_hal_amd_gpu_pm4_submission_wait_t* waits) {
   for (iree_host_size_t i = 0; i < wait_count; ++i) {
     if (waits[i].signal && waits[i].signal->block->pool != joined_pool) {
+      fprintf(stderr, "[sig] pm4wait addr=0x%llx host=%llu pool=%p\n",
+              (unsigned long long)waits[i].signal->device_address,
+              (unsigned long long)(waits[i].signal->host_value
+                                       ? *waits[i].signal->host_value
+                                       : 0),
+              (void*)waits[i].signal->block->pool);
+      fflush(stderr);
       words = iree_hal_amd_gpu_pm4_emit_wait32(
           words, waits[i].signal->device_address, 1, UINT32_MAX,
           IREE_HAL_AMD_GPU_PM4_COMPARISON_EQUAL);
