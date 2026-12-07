@@ -32,6 +32,7 @@
 #include "iree/hal/driver/amd/gpu/queue/pm4/state.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/submission.h"
 #include "iree/hal/driver/amd/gpu/queue/program.h"
+#include "iree/hal/driver/amd/gpu/queue/s46_probe.h"
 #include "iree/hal/driver/amd/gpu/queue/transfer.h"
 #include "iree/hal/driver/amd/gpu/queue/user_queue.h"
 #include "iree/hal/driver/amd/status.h"
@@ -1199,6 +1200,9 @@ void iree_hal_amd_gpu_pm4_fail_native(iree_hal_amd_gpu_pm4_queue_t* queue,
   if (iree_atomic_compare_exchange_strong(&queue->native_failure, &expected,
                                           status, iree_memory_order_release,
                                           iree_memory_order_relaxed)) {
+    // Slice-46: first latch flushes the buffered full-IB / SDMA / slot-7
+    // evidence. One-shot: the ring resets after flushing.
+    s46_ring_flush("pm4-fail-native");
     // A publishing caller hands off before its existing closed-queue wake.
     // Failure fanout then runs on completion, never on a competing observer.
     iree_hal_amd_gpu_pm4_queue_close(&queue->base);

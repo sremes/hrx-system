@@ -12,7 +12,9 @@
 #include "iree/hal/driver/amd/gpu/queue/blit.h"
 #include "iree/hal/driver/amd/gpu/queue/control_program.h"
 #include "iree/hal/driver/amd/gpu/queue/dma_transfer.h"
+#include "iree/hal/driver/amd/gpu/queue/pm4/commands.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/state.h"
+#include "iree/hal/driver/amd/gpu/queue/s46_probe.h"
 
 // A local compute join followed by full cache acquisition establishes the
 // payload dependency independently of the producer's asynchronous signal write.
@@ -33,11 +35,25 @@ iree_hal_amd_gpu_pm4_joined_signal_pool(
              : NULL;
 }
 
+// Slice-46 dormant wait encoding: OFF by default, emission bit-identical.
+// S46_NON_OFFLOAD_WAIT=1 selects the 9-DWORD WAIT_REG_MEM64 without polling
+// offload; S46_INVALIDATE_BEFORE_WAIT=1 emits an 8-DWORD ACQUIRE_MEM ahead of
+// each wait; S46_PADDED_SIGNAL_SLOTS=1 appends a 16-DWORD NOP so each waited
+// slot occupies a 64-byte-padded extent. Word accounting mirrors emission.
+static uint32_t iree_hal_amd_gpu_pm4_wait_per_wait_count(void) {
+  uint32_t per_wait = 7;
+  if (s46_flag("S46_NON_OFFLOAD_WAIT")) per_wait = 9;
+  if (s46_flag("S46_INVALIDATE_BEFORE_WAIT")) per_wait += 8;
+  if (s46_flag("S46_PADDED_SIGNAL_SLOTS")) per_wait += 16;
+  return per_wait;
+}
+
 static uint32_t iree_hal_amd_gpu_pm4_wait_word_count(
     const iree_hal_amd_gpu_signal_pool_t* joined_pool,
     iree_host_size_t wait_count,
     const iree_hal_amd_gpu_pm4_submission_wait_t* waits,
     uint32_t native_wait_count) {
+  const uint32_t per_wait = iree_hal_amd_gpu_pm4_wait_per_wait_count();
   if (joined_pool) {
     for (iree_host_size_t i = 0; i < wait_count; ++i) {
       if (waits[i].signal && waits[i].signal->block->pool == joined_pool) {
@@ -45,13 +61,16 @@ static uint32_t iree_hal_amd_gpu_pm4_wait_word_count(
       }
     }
   }
-  return native_wait_count * 7;
+  return native_wait_count * per_wait;
 }
 
 static uint32_t* iree_hal_amd_gpu_pm4_wait_emit(
     uint32_t* words, const iree_hal_amd_gpu_signal_pool_t* joined_pool,
     iree_host_size_t wait_count,
     const iree_hal_amd_gpu_pm4_submission_wait_t* waits) {
+  const bool non_offload = s46_flag("S46_NON_OFFLOAD_WAIT");
+  const bool invalidate = s46_flag("S46_INVALIDATE_BEFORE_WAIT");
+  const bool padded = s46_flag("S46_PADDED_SIGNAL_SLOTS");
   for (iree_host_size_t i = 0; i < wait_count; ++i) {
     if (waits[i].signal && waits[i].signal->block->pool != joined_pool) {
       fprintf(stderr, "[sig] pm4wait addr=0x%llx host=%llu pool=%p\n",
@@ -61,9 +80,21 @@ static uint32_t* iree_hal_amd_gpu_pm4_wait_emit(
                                        : 0),
               (void*)waits[i].signal->block->pool);
       fflush(stderr);
-      words = iree_hal_amd_gpu_pm4_emit_wait32(
-          words, waits[i].signal->device_address, 1, UINT32_MAX,
-          IREE_HAL_AMD_GPU_PM4_COMPARISON_EQUAL);
+      if (invalidate) {
+        words = iree_hal_amd_gpu_pm4_emit_acquire(words, 0);
+      }
+      if (non_offload) {
+        words = iree_hal_amd_gpu_pm4_emit_wait64(
+            words, waits[i].signal->device_address, 1, UINT64_MAX,
+            IREE_HAL_AMD_GPU_PM4_COMPARISON_EQUAL);
+      } else {
+        words = iree_hal_amd_gpu_pm4_emit_wait32(
+            words, waits[i].signal->device_address, 1, UINT32_MAX,
+            IREE_HAL_AMD_GPU_PM4_COMPARISON_EQUAL);
+      }
+      if (padded) {
+        words = iree_hal_amd_gpu_pm4_emit_nop(words, 16);
+      }
     }
   }
   return words;
@@ -298,6 +329,11 @@ iree_hal_amd_gpu_pm4_publish_commit(
   if (submission->signal) {
     // One native completion establishes visibility for both dependent GPU
     // work and CPU retirement. Its signal remains owned by each observer.
+    // Slice-46: ring-buffer the producing slot + full 64B line at submit
+    // time so the flush names which queue (compute release vs SDMA fence)
+    // wrote the 1.
+    s46_ring_log_signal_line("pm4-release", queue->options.queue_ordinal,
+                             submission->signal);
     words = iree_hal_amd_gpu_pm4_emit_release32(
         words, release_cache_control, submission->signal->device_address, 1);
   } else {
@@ -455,7 +491,9 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_transfer(
   const uint32_t word_budget =
       iree_min(queue->producer.ring.capacity / 2, 16384u);
   const uint32_t maximum_wait_words =
-      first ? submission->native_wait_count * 7 : 0;
+      first ? submission->native_wait_count *
+                  iree_hal_amd_gpu_pm4_wait_per_wait_count()
+            : 0;
   iree_hal_amd_gpu_dma_transfer_chunk_t chunk;
   const uint32_t word_capacity =
       iree_min(IREE_HAL_AMD_GPU_DMA_TRANSFER_MAX_WORDS,
@@ -565,7 +603,7 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_transfer(
   iree_memcpy_write_only(words, chunk.words, chunk.word_count * sizeof(*words));
   words += chunk.word_count;
   return iree_hal_amd_gpu_pm4_publish_commit(
-      queue, submission, position, &reservation, body_words, 0, wait_words / 7,
+      queue, submission, position, &reservation, body_words, 0, wait_words / iree_hal_amd_gpu_pm4_wait_per_wait_count(),
       words, after, arguments->end, chunk.download, terminal);
 }
 
@@ -666,7 +704,9 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_execute(
       &queue->producer.scratch, command->scratch_wave_byte_length,
       queue->kernel != NULL);
   const uint32_t prefix_words =
-      submission->native_wait_count * 7 + scratch_words + program_words;
+      submission->native_wait_count *
+          iree_hal_amd_gpu_pm4_wait_per_wait_count() +
+      scratch_words + program_words;
   const bool native_signal =
       iree_hal_amd_gpu_pm4_needs_native_signal(submission->signals);
   const iree_hal_amd_gpu_pm4_barrier_t after = {
@@ -1079,7 +1119,7 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
     }
   }
   return iree_hal_amd_gpu_pm4_publish_commit(
-      queue, submission, position, &reservation, body_words, 0, wait_words / 7,
+      queue, submission, position, &reservation, body_words, 0, wait_words / iree_hal_amd_gpu_pm4_wait_per_wait_count(),
       words, after, argument_end, (iree_hal_amd_gpu_download_t){0}, true);
 }
 
@@ -1189,6 +1229,6 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_control(
                                           submission->control.command);
   }
   return iree_hal_amd_gpu_pm4_publish_commit(
-      queue, submission, position, &reservation, body_words, 0, wait_words / 7,
+      queue, submission, position, &reservation, body_words, 0, wait_words / iree_hal_amd_gpu_pm4_wait_per_wait_count(),
       words, after, argument_end, (iree_hal_amd_gpu_download_t){0}, true);
 }

@@ -9,6 +9,7 @@
 #include <stdio.h>
 
 #include "iree/async/frontier_tracker.h"
+#include "iree/hal/driver/amd/gpu/queue/s46_probe.h"
 #include "iree/hal/driver/amd/gpu/queue/sdma/growth.h"
 #include "iree/hal/driver/amd/gpu/queue/sdma/state.h"
 #include "iree/hal/driver/amd/status.h"
@@ -277,6 +278,11 @@ static void iree_hal_amd_gpu_sdma_retired(
     void* user_data, amdf_status_t native_status,
     iree_hal_amd_gpu_sdma_retirement_t retirement) {
   iree_hal_amd_gpu_sdma_span_t* span = user_data;
+  // Slice-46: an SDMA-observed native failure flushes the shared ring with
+  // the latch. One-shot: the ring resets after flushing.
+  if (!amdf_status_is_ok(native_status)) {
+    s46_ring_flush("sdma-terminal");
+  }
   iree_hal_amd_gpu_sdma_operation_t* operation = span->operation;
   iree_hal_amd_gpu_sdma_queue_t* queue = operation->queue;
   iree_status_t status =
@@ -387,6 +393,73 @@ static void iree_hal_amd_gpu_sdma_accepted(void* user_data) {
   }
 }
 
+// Slice-46: phase/kind names for the ring log.
+static const char* iree_hal_amd_gpu_sdma_s46_phase_name(
+    iree_hal_amd_gpu_sdma_phase_t phase) {
+  switch (phase) {
+    case IREE_HAL_AMD_GPU_SDMA_PHASE_WAITS:
+      return "WAITS";
+    case IREE_HAL_AMD_GPU_SDMA_PHASE_BEFORE:
+      return "BEFORE";
+    case IREE_HAL_AMD_GPU_SDMA_PHASE_INITIALIZE:
+      return "INITIALIZE";
+    case IREE_HAL_AMD_GPU_SDMA_PHASE_BODY:
+      return "BODY";
+    case IREE_HAL_AMD_GPU_SDMA_PHASE_AFTER:
+      return "AFTER";
+    case IREE_HAL_AMD_GPU_SDMA_PHASE_SIGNAL:
+      return "SIGNAL";
+    case IREE_HAL_AMD_GPU_SDMA_PHASE_END:
+      return "END";
+    default:
+      return "UNKNOWN";
+  }
+}
+
+// Slice-46: heuristic scan of freshly emitted words for SDMA COPY packets
+// (opcode 1, seven DWORDs: len-1, flags, src_lo, src_hi, dst_lo, dst_hi) with
+// range classification against the queue staging window. Logging-only; packet
+// emission is untouched.
+static void iree_hal_amd_gpu_sdma_s46_scan_copies(
+    iree_hal_amd_gpu_sdma_queue_t* queue,
+    iree_hal_amd_gpu_sdma_operation_t* operation, const char* phase_name,
+    const uint32_t* begin, const uint32_t* end) {
+  const uint64_t stag = queue->staging->address;
+  const uint64_t stag_len = queue->options.staging_capacity;
+  const uint64_t sig_base =
+      operation->signal ? operation->signal->block->device_address : 0;
+  const uint32_t* p = begin;
+  while (p < end) {
+    const uint32_t remaining = (uint32_t)(end - p);
+    if (*p == 1 && remaining >= 7) {
+      const uint64_t src = (uint64_t)p[3] | ((uint64_t)p[4] << 32);
+      const uint64_t dst = (uint64_t)p[5] | ((uint64_t)p[6] << 32);
+      const uint32_t len = p[1] + 1;
+      const int src_stage = src >= stag && src - stag < stag_len;
+      const int dst_stage = dst >= stag && dst - stag < stag_len;
+      s46_ring_log(
+          "[s46-sdma-xfer] kind=%d phase=%s src=0x%llx dst=0x%llx len=%u "
+          "src_stage=%d dst_stage=%d sigbase=0x%llx",
+          (int)operation->kind, phase_name, (unsigned long long)src,
+          (unsigned long long)dst, len, src_stage, dst_stage,
+          (unsigned long long)sig_base);
+      p += 7;
+    } else if ((*p & 0xFFu) == 5 && remaining >= 4) {
+      p += 4;
+    } else if ((*p & 0xFFu) == 8 && remaining >= 6) {
+      p += 6;
+    } else if ((*p & 0xFFu) == 17 && remaining >= 5) {
+      p += 5;
+    } else if ((*p & 0xFFu) == 13 && remaining >= 3) {
+      p += 3;
+    } else if ((*p & 0xFFu) == 11 && remaining >= 5) {
+      p += 5;
+    } else {
+      p += 1;
+    }
+  }
+}
+
 static iree_status_t iree_hal_amd_gpu_sdma_emit(
     iree_hal_amd_gpu_sdma_operation_t* operation,
     iree_hal_amd_gpu_sdma_span_t* span, uint32_t* out_word_count) {
@@ -406,6 +479,11 @@ static iree_status_t iree_hal_amd_gpu_sdma_emit(
          next->phase != IREE_HAL_AMD_GPU_SDMA_PHASE_END &&
          iree_status_is_ok(status)) {
     const uint32_t capacity = (uint32_t)(end - words);
+    // Slice-46: capture the phase/words/wait-cursor before emission so the
+    // per-op record below can attribute the delta. Ring-buffered only.
+    const iree_hal_amd_gpu_sdma_phase_t s46_phase = next->phase;
+    uint32_t* const s46_words_before = words;
+    const iree_host_size_t s46_waits_before = next->wait;
     switch (next->phase) {
       case IREE_HAL_AMD_GPU_SDMA_PHASE_WAITS:
         while (next->wait < operation->wait_count && !full) {
@@ -572,6 +650,51 @@ static iree_status_t iree_hal_amd_gpu_sdma_emit(
       case IREE_HAL_AMD_GPU_SDMA_PHASE_END:
         IREE_BUILTIN_UNREACHABLE();
     }
+    // Slice-46: per-op record by phase. Opcode/size come from the emitted
+    // extent; COPY endpoints are decoded heuristically by the scan; EXECUTE
+    // records its program address, SIGNAL its fence slot, WAITS its first
+    // waited address. All ring-buffered; flushed only on a latch.
+    if (words != s46_words_before) {
+      const char* s46_name =
+          iree_hal_amd_gpu_sdma_s46_phase_name(s46_phase);
+      s46_ring_log("[s46-sdma] kind=%d phase=%s words=%u slot=%u epoch=%llu",
+                   (int)operation->kind, s46_name,
+                   (unsigned)(words - s46_words_before), operation->slot,
+                   (unsigned long long)span->epoch);
+      iree_hal_amd_gpu_sdma_s46_scan_copies(queue, operation, s46_name,
+                                            s46_words_before, words);
+      if (operation->kind == IREE_HAL_AMD_GPU_SDMA_OPERATION_EXECUTE &&
+          s46_phase == IREE_HAL_AMD_GPU_SDMA_PHASE_BODY) {
+        const uint64_t prog = operation->execute.instance
+                                  ? operation->execute.instance->address
+                                  : 0;
+        s46_ring_log("[s46-sdma-exec] prog=0x%llx init_len=%llu",
+                     (unsigned long long)prog,
+                     (unsigned long long)operation->execute.initialize_length);
+      }
+      if (s46_phase == IREE_HAL_AMD_GPU_SDMA_PHASE_SIGNAL &&
+          operation->signal) {
+        const iree_hal_amd_gpu_signal_block_t* s46_block =
+            operation->signal->block;
+        const uint32_t s46_slot =
+            s46_block->stride
+                ? (uint32_t)((operation->signal->device_address -
+                              s46_block->device_address) /
+                             s46_block->stride)
+                : 0;
+        s46_ring_log("[s46-sdma-fence] slot=%u addr=0x%llx",
+                     s46_slot,
+                     (unsigned long long)operation->signal->device_address);
+      }
+      if (s46_phase == IREE_HAL_AMD_GPU_SDMA_PHASE_WAITS &&
+          next->wait > s46_waits_before &&
+          operation->waits[s46_waits_before].signal) {
+        s46_ring_log("[s46-sdma-wait] addr=0x%llx count=%llu",
+                     (unsigned long long)operation->waits[s46_waits_before]
+                         .signal->device_address,
+                     (unsigned long long)(next->wait - s46_waits_before));
+      }
+    }
   }
   *out_word_count = (uint32_t)(words - span->words);
   return status;
@@ -619,6 +742,15 @@ static bool iree_hal_amd_gpu_sdma_prepare(void* user_data, uint64_t position) {
               (unsigned long long)(operation->signal->device_address +
                                    queue->options.signal_layout.value_offset));
       fflush(stderr);
+      // Slice-46: ring-buffer the full 64B producer line + the queue-owned
+      // VA ranges so the flush can resolve every DMA_DATA endpoint to a
+      // named allocation by range containment.
+      s46_ring_log_signal_line("sdma-fence", queue->options.queue_ordinal,
+                               operation->signal);
+      s46_ring_log("[s46-table] sdma-staging addr=0x%llx len=%llu q=%u",
+                   (unsigned long long)queue->staging->address,
+                   (unsigned long long)queue->options.staging_capacity,
+                   queue->options.queue_ordinal);
     }
     if (iree_status_is_ok(status) && !pending &&
         operation->kind == IREE_HAL_AMD_GPU_SDMA_OPERATION_EXECUTE) {

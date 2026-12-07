@@ -6,6 +6,10 @@
 
 #include "iree/hal/driver/amd/gpu/queue/signal.h"
 
+#include "iree/hal/driver/amd/gpu/queue/s46_probe.h"
+
+#include <string.h>
+
 static_assert(sizeof(iree_hal_amd_gpu_signal_t) <= 40,
               "logical completion adds one independently retained owner");
 static_assert(offsetof(iree_hal_amd_gpu_signal_pool_t, returned) == 64,
@@ -359,4 +363,40 @@ void iree_hal_amd_gpu_signal_release(iree_hal_amd_gpu_signal_t* signal) {
       notification.fn(notification.user_data);
     }
   }
+}
+
+// Slice-46: ring-buffers the 64-byte host line for block slots [0,8) plus the
+// producing slot identity. Slots past the block capacity read as all-ones.
+// Pure query: no allocation, no native call, no stderr.
+void s46_ring_log_signal_line(const char* tag, unsigned queue_ordinal,
+                              const struct iree_hal_amd_gpu_signal_t* signal) {
+  const iree_hal_amd_gpu_signal_block_t* block = signal->block;
+  const iree_hal_amd_gpu_signal_frontiers_t* frontiers =
+      iree_hal_amd_gpu_signal_block_frontiers(block);
+  const uint32_t capacity = frontiers ? frontiers->capacity : 0;
+  const uint32_t slot =
+      block->stride
+          ? (uint32_t)((signal->device_address - block->device_address) /
+                       block->stride)
+          : 0;
+  uint64_t line[8];
+  uint32_t i;
+  for (i = 0; i < 8; ++i) {
+    if (i < capacity) {
+      memcpy(&line[i], block->host_values + (uint64_t)i * block->stride,
+             sizeof(line[i]));
+    } else {
+      line[i] = UINT64_MAX;
+    }
+  }
+  s46_ring_log(
+      "[s46-slot7] %s q=%u slot=%u/%u addr=0x%llx base=0x%llx stride=%u "
+      "line=%llx %llx %llx %llx %llx %llx %llx %llx",
+      tag, queue_ordinal, slot, capacity,
+      (unsigned long long)signal->device_address,
+      (unsigned long long)block->device_address, block->stride,
+      (unsigned long long)line[0], (unsigned long long)line[1],
+      (unsigned long long)line[2], (unsigned long long)line[3],
+      (unsigned long long)line[4], (unsigned long long)line[5],
+      (unsigned long long)line[6], (unsigned long long)line[7]);
 }

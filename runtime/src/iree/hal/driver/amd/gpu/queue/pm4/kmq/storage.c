@@ -8,10 +8,55 @@
 
 #include "iree/base/time.h"
 #include "iree/hal/driver/amd/gpu/queue/backing.h"
+#include "iree/hal/driver/amd/gpu/queue/s46_probe.h"
 #include "iree/hal/driver/amd/status.h"
 
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
+
+// Slice-46 shared ring: heavy per-submit diagnostics buffer here and flush
+// only on a device-lost latch so the submit path keeps its timing. Single
+// definition for the whole iree.dll; all runtime TUs share it.
+#define S46_RING_LINES 256
+#define S46_RING_WORDS 240
+static char s46_ring_buf[S46_RING_LINES][S46_RING_WORDS];
+static int s46_ring_head = 0;
+static int s46_ring_count = 0;
+
+void s46_ring_log(const char* fmt, ...) {
+  char* dst = s46_ring_buf[s46_ring_head];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(dst, S46_RING_WORDS, fmt, ap);
+  va_end(ap);
+  dst[S46_RING_WORDS - 1] = '\0';
+  s46_ring_head = (s46_ring_head + 1) % S46_RING_LINES;
+  if (s46_ring_count < S46_RING_LINES) ++s46_ring_count;
+}
+
+void s46_ring_flush(const char* reason) {
+  int i;
+  fprintf(stderr, "[s46-ring] flush reason=%s lines=%d\n", reason,
+          s46_ring_count);
+  for (i = 0; i < s46_ring_count; ++i) {
+    int idx =
+        (s46_ring_head - s46_ring_count + i + 2 * S46_RING_LINES) %
+        S46_RING_LINES;
+    fprintf(stderr, "[s46-ring] %s\n", s46_ring_buf[idx]);
+  }
+  fflush(stderr);
+  // One-shot evidence: a later latch prints only lines buffered after this
+  // flush, so multiple flush sites never duplicate the same lines.
+  s46_ring_count = 0;
+}
+
+int s46_flag(const char* name) {
+  const char* value = getenv(name);
+  return value != NULL && value[0] == '1';
+}
 
 iree_status_t iree_hal_amd_gpu_pm4_kmq_storage_allocate(
     iree_hal_amd_gpu_context_t* context, uint32_t family_ordinal,
@@ -50,6 +95,9 @@ iree_status_t iree_hal_amd_gpu_pm4_kmq_storage_allocate(
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_backing_allocate(
       context, memory_options, command_capacity, 64, &storage->memory,
       &storage->address));
+  s46_ring_log("[s46-table] kmq-ib range addr=0x%llx len=%llu queue=%p",
+               (unsigned long long)storage->address,
+               (unsigned long long)command_capacity, (void*)storage->queue);
   iree_hal_amd_gpu_pm4_ring_initialize(
       (uint32_t*)storage->memory.contents.data,
       (uint32_t)(command_capacity / sizeof(uint32_t)),
@@ -82,6 +130,18 @@ amdf_status_t iree_hal_amd_gpu_pm4_kmq_storage_submit(
             dwords[9], dwords[10], dwords[11], dwords[12], dwords[13],
             dwords[14], dwords[15]);
     fflush(stderr);
+    // Slice-46: the synchronous line above stays 16 dwords as the timing
+    // baseline; the full 80-dword point-7-class IB goes to the ring and is
+    // flushed only on a device-lost latch.
+    for (int s46_row = 0; s46_row < 5; ++s46_row) {
+      const uint32_t* row = dwords + s46_row * 16;
+      s46_ring_log(
+          "[s46-ib] position=%llu row=%d/5 %08X %08X %08X %08X %08X %08X %08X "
+          "%08X %08X %08X %08X %08X %08X %08X %08X %08X",
+          (unsigned long long)position, s46_row, row[0], row[1], row[2], row[3],
+          row[4], row[5], row[6], row[7], row[8], row[9], row[10], row[11],
+          row[12], row[13], row[14], row[15]);
+    }
   }
   amdf_status_t status = storage->context->gpu->kernel_queue_submit(
       storage->queue, &submission, &point);

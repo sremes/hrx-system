@@ -501,6 +501,28 @@ static iree_status_t loom_serve_text_submit_epoch(
           (size_t)count, (size_t)service->epoch.input_count,
           (size_t)service->epoch.device_epochs);
   fflush(stderr);
+  // Slice-46: sampled token-ID logging per decode step. Token IDs are
+  // otherwise unlogged (logprobs is null and death runs return no body), so
+  // one line per span names the anchor the device is about to extend.
+  for (iree_host_size_t disc_i = 0; disc_i < service->epoch.count; ++disc_i) {
+    const loom_serve_text_span_t* disc_span = &service->epoch.spans[disc_i];
+    if (disc_span->token_count != 0 && disc_span->token_ids != NULL) {
+      fprintf(stderr,
+              "[s46-tok] submit serial=%llu span=%llu row=%llu n=%llu "
+              "tok0=%d flags=0x%x prefill=%d\n",
+              (unsigned long long)disc_serial, (unsigned long long)disc_i,
+              (unsigned long long)disc_span->row_index,
+              (unsigned long long)disc_span->token_count,
+              (int)disc_span->token_ids[0],
+              (unsigned)disc_span->flags,
+              (int)service->epoch.prefill[disc_i]);
+    } else {
+      fprintf(stderr, "[s46-tok] submit serial=%llu span=%llu row=%llu n=0\n",
+              (unsigned long long)disc_serial, (unsigned long long)disc_i,
+              (unsigned long long)disc_span->row_index);
+    }
+  }
+  fflush(stderr);
   IREE_TRACE_ZONE_APPEND_VALUE_I64(z0, service->epoch.start.serial);
   loom_serve_text_capture_t* capture = NULL;
   const bool encodes =
@@ -592,6 +614,13 @@ static iree_status_t loom_serve_text_process_output(void* user_data) {
         session->request.finish_reason = "stop";
       }
     } else if (output->output_count) {
+      // Slice-46: sampled decode output token. One line per row per epoch;
+      // names the token the device selected for this step.
+      fprintf(stderr, "[s46-tok] output serial=%llu row=%llu count=%u tok0=%d\n",
+              (unsigned long long)service->epoch.start.serial,
+              (unsigned long long)service->epoch.spans[i].row_index,
+              (unsigned)output->output_count, (int)output->tokens[0]);
+      fflush(stderr);
       status = loom_serve_text_session_append_tokens(
           session, service->name, output->output_count, output->tokens,
           &service->scratch, &service->tool_calls, &service->completion_scratch,
