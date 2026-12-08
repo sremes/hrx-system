@@ -9,6 +9,7 @@
 #include "iree/base/time.h"
 #include "iree/hal/driver/amd/gpu/queue/backing.h"
 #include "iree/hal/driver/amd/gpu/queue/s46_probe.h"
+#include "iree/hal/driver/amd/gpu/queue/signal.h"
 #include "iree/hal/driver/amd/status.h"
 
 #include <stdarg.h>
@@ -56,6 +57,277 @@ void s46_ring_flush(const char* reason) {
 int s46_flag(const char* name) {
   const char* value = getenv(name);
   return value != NULL && value[0] == '1';
+}
+
+// Slice-47 position-based IB capture: every submit's IB dwords plus host
+// timestamps, kept in memory with no submit-path stderr. Dwarf submits are at
+// most 80 dwords (320 B), so 128 dwords per entry captures them fully; larger
+// prefill submits truncate with the total length retained. ~50 KB total.
+#define S47_MAX_SUBMITS 128
+#define S47_MAX_DWORDS 128
+typedef struct {
+  int has;
+  int printed;
+  void* queue;
+  uint64_t position;
+  uint64_t pending_off;
+  uint64_t pending_len;
+  int64_t t_ns;
+  int64_t wall_s;
+  uint64_t point;
+  int point_valid;
+  uint32_t ndwords;
+  uint32_t dwords[S47_MAX_DWORDS];
+} s47_entry_t;
+static s47_entry_t s47_entries[S47_MAX_SUBMITS];
+static int s47_used = 0;
+static int s47_destroy_flushed = 0;
+
+void s47_capture_submit(uint64_t position, uint64_t pending_off,
+                        uint64_t pending_len, const uint32_t* dwords,
+                        uint64_t data_len_bytes, int64_t t_ns, int64_t wall_s,
+                        void* queue) {
+  int i, idx = -1;
+  for (i = 0; i < s47_used; ++i) {
+    if (s47_entries[i].has && s47_entries[i].position == position &&
+        s47_entries[i].queue == queue) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) {
+    if (s47_used < S47_MAX_SUBMITS) {
+      idx = s47_used++;
+    } else {
+      idx = (int)(position % (uint64_t)S47_MAX_SUBMITS);
+    }
+  }
+  s47_entry_t* e = &s47_entries[idx];
+  e->has = 1;
+  e->printed = 0;
+  e->queue = queue;
+  e->position = position;
+  e->pending_off = pending_off;
+  e->pending_len = pending_len;
+  e->t_ns = t_ns;
+  e->wall_s = wall_s;
+  e->point = 0;
+  e->point_valid = 0;
+  e->ndwords = 0;
+  if (dwords != NULL && pending_len != 0) {
+    uint64_t want = pending_len / 4;
+    uint32_t n = want > S47_MAX_DWORDS ? S47_MAX_DWORDS : (uint32_t)want;
+    // Guard against a torn pending extent: only copy what fits.
+    if (pending_off + (uint64_t)n * 4 <= data_len_bytes) {
+      uint32_t k;
+      for (k = 0; k < n; ++k) e->dwords[k] = dwords[k];
+      e->ndwords = n;
+    }
+  }
+}
+
+void s47_capture_point(uint64_t position, uint64_t point, void* queue) {
+  int i;
+  for (i = 0; i < s47_used; ++i) {
+    if (s47_entries[i].has && s47_entries[i].position == position &&
+        s47_entries[i].queue == queue) {
+      s47_entries[i].point = point;
+      s47_entries[i].point_valid = 1;
+      return;
+    }
+  }
+}
+
+static void s47_print_entry(const s47_entry_t* e) {
+  int r, rows;
+  fprintf(stderr,
+          "[s47-ib] position=%llu queue=%p off=%llu len=%llu ndwords=%u "
+          "t_ns=%lld wall_s=%lld point=%llu%s\n",
+          (unsigned long long)e->position, e->queue,
+          (unsigned long long)e->pending_off,
+          (unsigned long long)e->pending_len, e->ndwords, (long long)e->t_ns,
+          (long long)e->wall_s, (unsigned long long)e->point,
+          e->point_valid ? "" : " (no-point)");
+  rows = (e->ndwords + 15) / 16;
+  for (r = 0; r < rows; ++r) {
+    int c;
+    char line[256];
+    int off = 0;
+    off += snprintf(line + off, sizeof(line) - off, "[s47-ib-dw] pos=%llu r=%d/%d",
+                    (unsigned long long)e->position, r, rows);
+    for (c = 0; c < 16; ++c) {
+      uint32_t idx = (uint32_t)r * 16 + (uint32_t)c;
+      if (idx < e->ndwords && off + 10 < (int)sizeof(line)) {
+        off += snprintf(line + off, sizeof(line) - off, " %08X",
+                        e->dwords[idx]);
+      }
+    }
+    fprintf(stderr, "%s\n", line);
+  }
+  if (e->pending_len / 4 > e->ndwords) {
+    fprintf(stderr,
+            "[s47-ib] position=%llu truncated total_dwords=%llu kept=%u\n",
+            (unsigned long long)e->position,
+            (unsigned long long)(e->pending_len / 4), e->ndwords);
+  }
+}
+
+static const s47_entry_t* s47_find(uint64_t position) {
+  int i;
+  const s47_entry_t* best = NULL;
+  for (i = 0; i < s47_used; ++i) {
+    if (s47_entries[i].has && s47_entries[i].position == position) {
+      // Prefer the most recently captured queue on collision.
+      best = &s47_entries[i];
+    }
+  }
+  return best;
+}
+
+void s47_flush_window(uint64_t center_position, int radius) {
+  int64_t p;
+  static int s47_window_done = 0;
+  // First latch wins: the stuck queue's tail. Later queues latching on the
+  // same wedge would only duplicate the same window.
+  if (s47_window_done) {
+    fprintf(stderr, "[s47] flush-window already done center=%llu (skip)\n",
+            (unsigned long long)center_position);
+    fflush(stderr);
+    return;
+  }
+  s47_window_done = 1;
+  fprintf(stderr, "[s47] flush-window center=%llu radius=%d used=%d\n",
+          (unsigned long long)center_position, radius, s47_used);
+  for (p = (int64_t)center_position - radius;
+       p <= (int64_t)center_position + radius; ++p) {
+    const s47_entry_t* found;
+    int i;
+    if (p < 0) continue;
+    found = s47_find((uint64_t)p);
+    if (found == NULL) {
+      fprintf(stderr, "[s47-ib] position=%lld missing (no native submit)\n",
+              (long long)p);
+      continue;
+    }
+    // Mark the backing entry printed to keep the destroy flush disjoint.
+    for (i = 0; i < s47_used; ++i) {
+      if (s47_entries[i].has &&
+          s47_entries[i].position == (uint64_t)p) {
+        s47_print_entry(&s47_entries[i]);
+        s47_entries[i].printed = 1;
+      }
+    }
+  }
+  fflush(stderr);
+  s47_dump_pools("latch-window");
+}
+
+void s47_flush_all(const char* reason) {
+  int i;
+  // Deterministic order: ascending position over the captured set.
+  fprintf(stderr, "[s47] flush-all reason=%s used=%d\n", reason, s47_used);
+  for (;;) {
+    uint64_t best_pos = UINT64_MAX;
+    int best = -1;
+    for (i = 0; i < s47_used; ++i) {
+      if (s47_entries[i].has && !s47_entries[i].printed &&
+          s47_entries[i].position < best_pos) {
+        best_pos = s47_entries[i].position;
+        best = i;
+      }
+    }
+    if (best < 0) break;
+    s47_print_entry(&s47_entries[best]);
+    s47_entries[best].printed = 1;
+  }
+  fflush(stderr);
+}
+
+// Slice-47 pool registry: one live block per queue ordinal, remembered from
+// each pm4-release / sdma-fence producer. The latch dumps both 64B lines
+// (slots [0,8) and [8,16)) so slot 11 (0x3830058 on q=0) is named with its
+// producing queue instead of assumed same-queue.
+#define S47_MAX_POOLS 8
+static struct {
+  int has;
+  unsigned queue_ordinal;
+  uint64_t base;
+  uint8_t* host_values;
+  uint32_t stride;
+  uint32_t capacity;
+} s47_pools[S47_MAX_POOLS];
+
+void s47_register_signal_block(
+    unsigned queue_ordinal, const struct iree_hal_amd_gpu_signal_t* signal) {
+  const iree_hal_amd_gpu_signal_block_t* block;
+  const iree_hal_amd_gpu_signal_frontiers_t* frontiers;
+  int i, slot = -1;
+  if (signal == NULL || signal->block == NULL) return;
+  block = signal->block;
+  frontiers = iree_hal_amd_gpu_signal_block_frontiers(block);
+  for (i = 0; i < S47_MAX_POOLS; ++i) {
+    if (s47_pools[i].has && s47_pools[i].queue_ordinal == queue_ordinal) {
+      slot = i;
+      break;
+    }
+    if (!s47_pools[i].has && slot < 0) slot = i;
+  }
+  if (slot < 0) slot = (int)(queue_ordinal % S47_MAX_POOLS);
+  s47_pools[slot].has = 1;
+  s47_pools[slot].queue_ordinal = queue_ordinal;
+  s47_pools[slot].base = block->device_address;
+  s47_pools[slot].host_values = block->host_values;
+  s47_pools[slot].stride = block->stride;
+  s47_pools[slot].capacity =
+      frontiers ? frontiers->capacity : 0;
+}
+
+void s47_dump_pools(const char* reason) {
+  int i, s;
+  fprintf(stderr, "[s47-pool] dump reason=%s pools=%d\n", reason,
+          S47_MAX_POOLS);
+  for (i = 0; i < S47_MAX_POOLS; ++i) {
+    uint64_t line0[8], line1[8];
+    if (!s47_pools[i].has) continue;
+    for (s = 0; s < 8; ++s) {
+      if ((uint32_t)s < s47_pools[i].capacity && s47_pools[i].host_values) {
+        memcpy(&line0[s], s47_pools[i].host_values + (uint64_t)s *
+                                                      s47_pools[i].stride,
+               sizeof(line0[s]));
+      } else {
+        line0[s] = UINT64_MAX;
+      }
+      if ((uint32_t)(8 + s) < s47_pools[i].capacity &&
+          s47_pools[i].host_values) {
+        memcpy(&line1[s], s47_pools[i].host_values +
+                              (uint64_t)(8 + s) * s47_pools[i].stride,
+               sizeof(line1[s]));
+      } else {
+        line1[s] = UINT64_MAX;
+      }
+    }
+    fprintf(stderr,
+            "[s47-pool] q=%u base=0x%llx stride=%u cap=%u "
+            "slots0-7=%llx %llx %llx %llx %llx %llx %llx %llx\n",
+            s47_pools[i].queue_ordinal,
+            (unsigned long long)s47_pools[i].base, s47_pools[i].stride,
+            s47_pools[i].capacity, (unsigned long long)line0[0],
+            (unsigned long long)line0[1], (unsigned long long)line0[2],
+            (unsigned long long)line0[3], (unsigned long long)line0[4],
+            (unsigned long long)line0[5], (unsigned long long)line0[6],
+            (unsigned long long)line0[7]);
+    fprintf(stderr,
+            "[s47-pool] q=%u base=0x%llx stride=%u cap=%u "
+            "slots8-15=%llx %llx %llx %llx %llx %llx %llx %llx\n",
+            s47_pools[i].queue_ordinal,
+            (unsigned long long)s47_pools[i].base, s47_pools[i].stride,
+            s47_pools[i].capacity, (unsigned long long)line1[0],
+            (unsigned long long)line1[1], (unsigned long long)line1[2],
+            (unsigned long long)line1[3], (unsigned long long)line1[4],
+            (unsigned long long)line1[5], (unsigned long long)line1[6],
+            (unsigned long long)line1[7]);
+  }
+  fflush(stderr);
 }
 
 iree_status_t iree_hal_amd_gpu_pm4_kmq_storage_allocate(
@@ -116,6 +388,21 @@ amdf_status_t iree_hal_amd_gpu_pm4_kmq_storage_submit(
   uint64_t point = 0;
   const uint64_t pending_offset = storage->pending.byte_offset;
   const uint64_t pending_length = storage->pending.byte_length;
+  // Slice-47: position-based capture of EVERY submit (no shape gating). The
+  // (1056,320) predicate missed twice; this copy is in-memory with no stderr.
+  {
+    const uint32_t* s47_dwords = NULL;
+    if (pending_length != 0 &&
+        pending_offset + pending_length <=
+            storage->memory.contents.data_length) {
+      s47_dwords = (const uint32_t*)(storage->memory.contents.data +
+                                     pending_offset);
+    }
+    s47_capture_submit(position, pending_offset, pending_length, s47_dwords,
+                       storage->memory.contents.data_length,
+                       (int64_t)iree_time_now(), (int64_t)time(NULL),
+                       (void*)storage->queue);
+  }
   if (pending_offset == 1056 && pending_length == 320 &&
       pending_offset + pending_length <= storage->memory.contents.data_length) {
     const uint32_t* dwords =
@@ -145,6 +432,7 @@ amdf_status_t iree_hal_amd_gpu_pm4_kmq_storage_submit(
   }
   amdf_status_t status = storage->context->gpu->kernel_queue_submit(
       storage->queue, &submission, &point);
+  s47_capture_point(position, point, (void*)storage->queue);
   {
     const uint64_t slot = position & storage->capacity_mask;
     fprintf(stderr,
@@ -248,6 +536,14 @@ amdf_status_t iree_hal_amd_gpu_pm4_kmq_storage_free(
     if (!amdf_status_is_ok(status)) {
       return status;
     }
+  }
+  // Slice-47: clean-exit survivor baseline. The first destroy to run flushes
+  // every captured submit not already printed by a latch window; later
+  // destroys are no-ops so the four KMQ queues share one baseline dump.
+  if (!s47_destroy_flushed) {
+    s47_destroy_flushed = 1;
+    s47_flush_all("kmq-destroy-clean");
+    s47_dump_pools("destroy-clean");
   }
   if (storage->queue) {
     fprintf(stderr, "[devlost] kmq-destroy queue=%p fence_base=%p\n",

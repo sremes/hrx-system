@@ -40,6 +40,30 @@ struct iree_hal_amd_gpu_signal_t;
 void s46_ring_log_signal_line(const char* tag, unsigned queue_ordinal,
                               const struct iree_hal_amd_gpu_signal_t* signal);
 
+// Slice-47 position-based IB capture: every submit's full IB dwords are copied
+// to an in-memory table at submit time (~50KB total, no stderr on the hot
+// path). The stuck submit +-2 is flushed with full dwords on a device-lost
+// latch; a clean shutdown flushes everything as the survivor baseline. No
+// size/offset gating: the (1056,320) predicate missed twice.
+void s47_capture_submit(uint64_t position, uint64_t pending_off,
+                        uint64_t pending_len, const uint32_t* dwords,
+                        uint64_t data_len_bytes, int64_t t_ns, int64_t wall_s,
+                        void* queue);
+void s47_capture_point(uint64_t position, uint64_t point, void* queue);
+// Flushes the stuck window [center-radius, center+radius] with full dwords
+// plus the 64B pool lines for every registered signal pool. Direct stderr,
+// one-shot per entry.
+void s47_flush_window(uint64_t center_position, int radius);
+// Flushes every captured submit not already printed by a latch window.
+// Called once on clean shutdown (survivor baseline).
+void s47_flush_all(const char* reason);
+// Remembers the signal block backing each queue ordinal so the latch can dump
+// the live 64B pool lines (slots [0,8) and [8,16), covering slot 11).
+void s47_register_signal_block(
+    unsigned queue_ordinal, const struct iree_hal_amd_gpu_signal_t* signal);
+// Direct-stderr dump of the registered 64B pool lines (both lines per pool).
+void s47_dump_pools(const char* reason);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

@@ -1203,6 +1203,15 @@ void iree_hal_amd_gpu_pm4_fail_native(iree_hal_amd_gpu_pm4_queue_t* queue,
     // Slice-46: first latch flushes the buffered full-IB / SDMA / slot-7
     // evidence. One-shot: the ring resets after flushing.
     s46_ring_flush("pm4-fail-native");
+    // Slice-47: position-based flush of the stuck submit +-2 with full dwords
+    // plus the 64B pool lines for both queues. Center on the last published
+    // position; the wedge tail is the first unretired submit.
+    {
+      uint64_t center = (uint64_t)iree_atomic_load(
+          &queue->producer.count, iree_memory_order_relaxed);
+      if (center > 0) center -= 1;
+      s47_flush_window(center, 2);
+    }
     // A publishing caller hands off before its existing closed-queue wake.
     // Failure fanout then runs on completion, never on a competing observer.
     iree_hal_amd_gpu_pm4_queue_close(&queue->base);

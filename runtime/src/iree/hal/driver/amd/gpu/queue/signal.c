@@ -380,6 +380,7 @@ void s46_ring_log_signal_line(const char* tag, unsigned queue_ordinal,
                        block->stride)
           : 0;
   uint64_t line[8];
+  uint64_t line_hi[8];
   uint32_t i;
   for (i = 0; i < 8; ++i) {
     if (i < capacity) {
@@ -387,6 +388,12 @@ void s46_ring_log_signal_line(const char* tag, unsigned queue_ordinal,
              sizeof(line[i]));
     } else {
       line[i] = UINT64_MAX;
+    }
+    if (8 + i < capacity) {
+      memcpy(&line_hi[i], block->host_values + (uint64_t)(8 + i) * block->stride,
+             sizeof(line_hi[i]));
+    } else {
+      line_hi[i] = UINT64_MAX;
     }
   }
   s46_ring_log(
@@ -399,4 +406,17 @@ void s46_ring_log_signal_line(const char* tag, unsigned queue_ordinal,
       (unsigned long long)line[2], (unsigned long long)line[3],
       (unsigned long long)line[4], (unsigned long long)line[5],
       (unsigned long long)line[6], (unsigned long long)line[7]);
+  // Slice-47: second 64B line covers slots [8,16) so slot 11 is attributed to
+  // its producing queue (compute release vs SDMA fence) instead of assumed.
+  s46_ring_log(
+      "[s46-slot15] %s q=%u slot=%u/%u addr=0x%llx base=0x%llx stride=%u "
+      "line8=%llx %llx %llx %llx %llx %llx %llx %llx",
+      tag, queue_ordinal, slot, capacity,
+      (unsigned long long)signal->device_address,
+      (unsigned long long)block->device_address, block->stride,
+      (unsigned long long)line_hi[0], (unsigned long long)line_hi[1],
+      (unsigned long long)line_hi[2], (unsigned long long)line_hi[3],
+      (unsigned long long)line_hi[4], (unsigned long long)line_hi[5],
+      (unsigned long long)line_hi[6], (unsigned long long)line_hi[7]);
+  s47_register_signal_block(queue_ordinal, signal);
 }
